@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Prompt enhancer button",
+    "description": "Adds an Enhance prompt button below the input box. One click asks the selected AI model to rewrite your plain text into a structured prompt with role, context, task, requirements, output format and constraints (WorkBuddy-style), then fills the result back in. Supports undo, cancel and a custom template, with English and Chinese UI.",
+    "detail": "docs/DETAIL.md"
+  }
+}
