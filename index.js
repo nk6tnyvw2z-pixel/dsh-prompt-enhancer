@@ -244,15 +244,20 @@ function readDefaultModel(ctx) {
   return undefined
 }
 
-/** Accumulate the visible text out of a generate() stream. */
+/**
+ * Accumulate a generate() stream. Thinking (`reasoning-delta`) is tracked
+ * separately from the answer (`text-delta`): a reasoning model can emit only
+ * thinking chunks, which must never be mistaken for the enhanced prompt.
+ */
 export function collector() {
-  const state = { text: '', finish: undefined, chunks: 0 }
+  const state = { text: '', reasoning: '', finish: undefined, chunks: 0 }
   return {
     state,
     push(chunk) {
       if (!chunk || typeof chunk !== 'object') return
       state.chunks += 1
       if (chunk.type === 'text-delta' && typeof chunk.text === 'string') state.text += chunk.text
+      else if (chunk.type === 'reasoning-delta' && typeof chunk.text === 'string') state.reasoning += chunk.text
       else if (chunk.type === 'finish') state.finish = chunk.reason
     },
   }
@@ -262,6 +267,16 @@ function finishKind(finish) {
   if (!finish) return undefined
   if (typeof finish === 'string') return finish
   return finish.kind
+}
+
+/**
+ * Some models (WorkBuddy's hy4flash-free among them) cannot turn thinking off.
+ * Hidden reasoning spends part of the output budget before a single visible
+ * character is written. Reserve a generous ceiling by default: maxTokens is a
+ * cap, so a short answer costs nothing extra. An explicit user budget wins.
+ */
+export function thinkingRoomBudget(raw) {
+  return Math.min(16384, Math.max(8192, estimateMaxTokens(raw) * 4))
 }
 
 /**
@@ -290,8 +305,21 @@ export async function enhance(ctx, invocation, settings) {
     return { kind: 'error', text: `增强失败：${error && error.message ? error.message : String(error)}` }
   }
 
-  const maxTokens = conf.maxOutputTokens > 0 ? conf.maxOutputTokens : estimateMaxTokens(raw)
   const effort = conf.reasoningEffort
+  // A one-shot rewrite needs visible output inside a tight token budget.
+  // Leaving effort on "auto" keeps a reasoner's default (often high). When the
+  // user picks "off"/auto we ask for "off" so capable models skip thinking and
+  // answer immediately; a model that cannot disable it simply rejects the
+  // effort and we retry without it (see the fallback below). Either way the
+  // budget below leaves room for hidden reasoning.
+  const requestedEffort = effort === '' ? 'off' : effort
+  // The WorkBuddy adapter cannot disable thinking on models like
+  // hy4flash-free: hidden reasoning consumes the visible token budget, so a
+  // chat-sized limit can yield an empty answer. Give thinking models a roomy
+  // ceiling by default; the user's explicit setting (maxOutputTokens > 0) wins.
+  const maxTokens = conf.maxOutputTokens > 0
+    ? conf.maxOutputTokens
+    : thinkingRoomBudget(raw)
 
   const controller = new AbortController()
   inflight.add(controller)
@@ -315,8 +343,8 @@ export async function enhance(ctx, invocation, settings) {
   // Effort is capability-checked inside prepareCall's configure callback: the
   // model list decides, so an unsupported level is simply not sent.
   const configure = (controls, modelInfo) => {
-    if (!supportsEffort(modelInfo, effort)) return controls
-    return { ...controls, reasoningEffort: effort }
+    if (!supportsEffort(modelInfo, requestedEffort)) return controls
+    return { ...controls, reasoningEffort: requestedEffort }
   }
 
   // A hand-built user message is allowed for a one-shot: it needs no identity
@@ -332,7 +360,7 @@ export async function enhance(ctx, invocation, settings) {
     } catch (error) {
       const message = error && error.message ? error.message : String(error)
       // Belt and braces: if a model rejects the effort anyway, retry without.
-      if (/reasoning|effort|thinking/i.test(message) && effort) {
+      if (/reasoning|effort|thinking/i.test(message) && requestedEffort) {
         call = await ctx.llm.prepareCall({ ...route, maxTokens }, signal, (controls) => controls)
       } else {
         throw error
@@ -378,7 +406,19 @@ export async function enhance(ctx, invocation, settings) {
     }
 
     const text = sink.state.text.trim()
-    if (!text) return { kind: 'error', text: '增强没有返回内容，请稍后重试。' }
+    if (!text) {
+      // The model may have emitted only hidden thinking. Never stream that
+      // back as the prompt: explain the situation with an actionable hint
+      // instead of the misleading generic "nothing returned" error.
+      if (sink.state.reasoning.trim()) {
+        return {
+          kind: 'error',
+          reasonOnly: true,
+          text: '模型只输出了思考过程，没有给出提示词正文。请在设置里把「思考强度」调低或关闭，并适当调大输出上限后重试。',
+        }
+      }
+      return { kind: 'error', text: '增强没有返回内容，请稍后重试。' }
+    }
     // 'max-tokens' means the model hit the output ceiling: the text stops
     // mid-sentence. Return it (a partial prompt still helps) but say so,
     // instead of a cheerful success over a cut-off result.
@@ -481,7 +521,7 @@ export const inject = ['llm']
 export function apply(ctx, config) {
   ctx.inject(['commands'], (c) => {
     c.commands.register({
-      definitionId: 'dsh-prompt-enhancer',
+      definitionId: '@local/prompt-enhancer',
       name: COMMAND_NAME,
       description: '把输入的大白话改写成结构化的增强提示词（AI 增强）',
       input: { hint: '输入你想增强的文字' },
