@@ -521,7 +521,7 @@ export const inject = ['llm']
 export function apply(ctx, config) {
   ctx.inject(['commands'], (c) => {
     c.commands.register({
-      definitionId: '@local/prompt-enhancer',
+      definitionId: 'dsh-prompt-enhancer',
       name: COMMAND_NAME,
       description: '把输入的大白话改写成结构化的增强提示词（AI 增强）',
       input: { hint: '输入你想增强的文字' },
