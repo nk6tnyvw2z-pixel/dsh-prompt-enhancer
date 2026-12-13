@@ -1,5 +1,5 @@
 window.__ModuleLoader__.load({
-  id: '@local/prompt-enhancer',
+  id: 'dsh-prompt-enhancer',
   factory(require) {
     const React = require('react')
     const ReactDom = require('react-dom')
