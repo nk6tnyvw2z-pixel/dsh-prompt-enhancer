@@ -205,4 +205,69 @@ const settings = (patch) => Object.assign({ prompt: '', reasoningEffort: 'off', 
   expect(noModel.kind === 'error' && noModel.text.includes('还没有选择模型'), 'no model: clear hint')
 }
 
+// 12. strength presets reach the system prompt
+{
+  expect(host.DEFAULTS.strength === 'auto', 'strength: defaults to auto')
+  expect(host.normalizeSettings({ strength: 'detailed' }).strength === 'detailed', 'strength: detailed survives')
+  expect(host.normalizeSettings({ strength: 'junk' }).strength === 'auto', 'strength: junk falls back')
+  expect(host.systemPrompt({ prompt: '', strength: 'concise' }).includes('简洁'), 'strength: concise guidance appended')
+  expect(host.systemPrompt({ prompt: '我的自定义提示词', strength: 'detailed' }).includes('详细'), 'strength: detailed guidance appended to custom prompt')
+  const ctx = makeCtx({
+    stream: () => streamOf([{ type: 'text-delta', index: 0, text: 'ok' }, { type: 'finish', reason: { kind: 'stop' } }]),
+  })
+  await host.enhance(ctx, invocation('x'), settings({ strength: 'standard' }))
+  expect(ctx.calls[0].streamOptions.system.includes('标准'), 'strength: selected preset reaches the call')
+}
+
+// 13. @file and /command protection round-trips through placeholders
+{
+  const draft = '请参考 @src/login.ts 并按 /review 检查'
+  const protectedText = host.protectText(draft)
+  expect(protectedText.tokens.length === 2, 'protect: both special tokens captured', JSON.stringify(protectedText.tokens))
+  expect(!protectedText.text.includes('@src/login.ts') && protectedText.text.includes('[[DSH_PRESERVE_0]]'), 'protect: @file replaced by placeholder', protectedText.text)
+  expect(host.restoreProtected(protectedText.text + ' 补充', protectedText.tokens) === draft + ' 补充', 'protect: placeholders restore exactly')
+  const ctx = makeCtx({
+    stream: () => streamOf([
+      { type: 'text-delta', index: 0, text: '## 目标\n保留 [[DSH_PRESERVE_0]] 与 [[DSH_PRESERVE_1]]' },
+      { type: 'finish', reason: { kind: 'stop' } },
+    ]),
+  })
+  const result = await host.enhance(ctx, invocation(draft), settings())
+  const sent = ctx.calls[0].streamOptions.messages[0].content[0].text
+  expect(sent.includes('[[DSH_PRESERVE_0]]') && !sent.includes('@src/login.ts'), 'protect: model sees placeholders')
+  expect(ctx.calls[0].streamOptions.system.includes('受保护内容'), 'protect: preservation instruction sent')
+  expect(result.kind === 'success' && result.text.includes('@src/login.ts') && result.text.includes('/review'), 'protect: result has original tokens', result.text)
+}
+
+// 14. streaming job exposes partial text and finishes with the restored result
+{
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  let started
+  const ready = new Promise((resolve) => { started = resolve })
+  const ctx = makeCtx({
+    stream: () => (async function* () {
+      yield { type: 'text-delta', index: 0, text: '生成中的 [[DSH_PRESERVE_0]]' }
+      started()
+      await gate
+      yield { type: 'text-delta', index: 0, text: '，已完成' }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    })(),
+  })
+  const jobId = 'job' + Date.now().toString(36)
+  const jobInvocation = invocation('看看 @src/a.ts 和 /help')
+  jobInvocation.rawInput = 'job:' + jobId + ' ' + jobInvocation.rawInput
+  const running = host.enhance(ctx, jobInvocation, settings())
+  await ready
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  const partial = host.readJob(jobId)
+  expect(partial && partial.text.includes('生成中的'), 'job: partial text is published', partial && partial.text)
+  expect(partial && partial.tokens.includes('@src/a.ts'), 'job: protected tokens travel with the job')
+  expect(partial && partial.done === false, 'job: not marked done while streaming')
+  release()
+  const result = await running
+  expect(result.kind === 'success' && result.text.includes('@src/a.ts') && result.text.includes('已完成'), 'job: final result restored', result.text)
+  expect(host.readJob(jobId).done === true, 'job: marked done after the result')
+}
+
 summary(failed)

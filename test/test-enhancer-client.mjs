@@ -53,7 +53,22 @@ function useEffect(fn) {
   }
 }
 
-const React = { createElement, useState, useRef, useEffect }
+function useSyncExternalStore(subscribe, getSnapshot) {
+  const hooks = current.hooks
+  const i = hookIndex++
+  let hook = hooks[i]
+  if (!hook) {
+    hook = hooks[i] = { subscribed: false }
+  }
+  if (!hook.subscribed) {
+    hook.subscribed = true
+    hook.unsubscribe = subscribe(function () { schedule() })
+  }
+  hook.snapshot = getSnapshot()
+  return hook.snapshot
+}
+
+const React = { createElement, useState, useRef, useEffect, useSyncExternalStore }
 const requireShim = (name) => {
   if (name === 'react') return React
   if (name === 'react-dom') return { createPortal: undefined }
@@ -95,7 +110,10 @@ function textOf(node) {
   if (node === null || node === undefined || node === false) return ''
   if (typeof node === 'string' || typeof node === 'number') return String(node)
   if (Array.isArray(node)) return node.map(textOf).join('')
-  return (node.props.children || []).map(textOf).join('')
+  const own = node.props && (node.type === 'textarea' || node.type === 'input')
+    ? String(node.props.value === undefined || node.props.value === null ? '' : node.props.value)
+    : ''
+  return own + (node.props.children || []).map(textOf).join('')
 }
 
 function walk(node, visit) {
@@ -117,10 +135,47 @@ const flush = async () => {
   await new Promise((resolve) => realSetTimeout(resolve, 0))
 }
 
+function makeLocale(initial) {
+  const dictionaries = new Map()
+  const listeners = new Set()
+  let active = initial
+  let revision = 0
+  return {
+    register(ns, dicts) {
+      dictionaries.set(ns, dicts)
+      revision += 1
+      return function () {}
+    },
+    bind(ns) {
+      return function (key) {
+        const dicts = dictionaries.get(ns)
+        if (dicts) {
+          const table = dicts[active] || dicts.en || dicts.zh
+          if (table && typeof table[key] === 'string') return table[key]
+        }
+        return key
+      }
+    },
+    subscribe(listener) {
+      listeners.add(listener)
+      return function () { listeners.delete(listener) }
+    },
+    getSnapshot() {
+      return { active: active, locales: [], revision: revision }
+    },
+    setActive(next) {
+      if (active === next) return
+      active = next
+      revision += 1
+      for (const listener of Array.from(listeners)) listener()
+    },
+  }
+}
+
 // The Client sends URL-safe, unpadded base64; turn a command line back into
 // the draft it carried.
 function payloadOf(line) {
-  const body = line.slice('/enhance b64:'.length)
+  const body = line.replace(/^\/enhance (?:job:[A-Za-z0-9_-]+ )?b64:/, '')
   const standard = body.replace(/-/g, '+').replace(/_/g, '/')
   const padded = standard + '='.repeat((4 - (standard.length % 4)) % 4)
   return Buffer.from(padded, 'base64').toString('utf8')
@@ -137,14 +192,15 @@ async function scenario(name, fn) {
 }
 
 // ---- harness ---------------------------------------------------------------
-const source = await readFile('D:/DSH/prompt-enhancer-bundle/client.js', 'utf8')
+const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
 
 const SETTINGS_PAYLOAD = {
   ok: true,
-  settings: { prompt: '自定义提示词', reasoningEffort: 'low', timeoutMs: 90000, maxOutputTokens: 1024 },
+  settings: { prompt: '自定义提示词', reasoningEffort: 'low', strength: 'detailed', timeoutMs: 90000, maxOutputTokens: 1024 },
   builtinPrompt: '内置提示词原文',
   efforts: ['', 'off', 'low', 'medium', 'high'],
-  defaults: { prompt: '', reasoningEffort: 'off', timeoutMs: 60000, maxOutputTokens: 0 },
+  strengths: ['auto', 'concise', 'standard', 'detailed'],
+  defaults: { prompt: '', reasoningEffort: 'off', strength: 'auto', timeoutMs: 60000, maxOutputTokens: 0 },
 }
 
 async function mount(options = {}) {
@@ -164,10 +220,19 @@ async function mount(options = {}) {
   // a 9-second conflict notice must not keep the process alive.
   globalThis.window.setTimeout = (fn, ms) => (ms && ms <= 50 ? realSetTimeout(fn, ms) : 0)
   globalThis.window.clearTimeout = () => {}
-  // The dialog wires Escape through window listeners; Node's global object has
-  // no DOM event API, so accept and drop the subscription.
-  globalThis.window.addEventListener = () => {}
-  globalThis.window.removeEventListener = () => {}
+  // Collect window listeners so the keyboard shortcut can be exercised without
+  // a DOM. SettingsDialog and the enhancer both subscribe to keydown.
+  const listeners = new Map()
+  globalThis.window.addEventListener = (type, fn) => {
+    const list = listeners.get(type) || []
+    list.push(fn)
+    listeners.set(type, list)
+  }
+  globalThis.window.removeEventListener = (type, fn) => {
+    const list = listeners.get(type) || []
+    const index = list.indexOf(fn)
+    if (index !== -1) list.splice(index, 1)
+  }
 
   let moduleExports = null
   globalThis.__ModuleLoader__ = { load(mod) { moduleExports = mod.factory(requireShim) } }
@@ -179,8 +244,13 @@ async function mount(options = {}) {
   let slotKey = null
   let registered = null
   const registrations = []
+  const locale = options.locale === undefined ? makeLocale('zh') : options.locale
 
   const ctx = {
+    get(key) {
+      if (key === 'locale') return locale || undefined
+      return undefined
+    },
     slots: {
       inject(key, factory) {
         slotKey = key
@@ -227,6 +297,8 @@ async function mount(options = {}) {
     setDraftCalls,
     executeCalls,
     fetches,
+    locale,
+    inject: moduleExports.inject,
     opts: registered.opts,
     registrations,
     tree: () => render(),
@@ -244,6 +316,10 @@ async function mount(options = {}) {
       await flush()
     },
     async flush() { await flush() },
+    async pressKey(event) {
+      for (const fn of Array.from(listeners.get('keydown') || [])) fn(event)
+      await flush()
+    },
   }
 }
 
@@ -277,8 +353,12 @@ await scenario('happy path replaces the draft and offers undo', async () => {
   const app = await mount({ draft: '帮我写个登录页' })
   await app.click(0)
   check(app.executeCalls.length === 1, 'happy: one command sent')
-  check(app.executeCalls[0].line.startsWith('/enhance b64:'), 'happy: draft travels encoded', app.executeCalls[0].line.slice(0, 24))
+  check(/^\/enhance (?:job:[A-Za-z0-9_-]+ )?b64:/.test(app.executeCalls[0].line), 'happy: draft travels encoded', app.executeCalls[0].line.slice(0, 24))
   check(payloadOf(app.executeCalls[0].line) === '帮我写个登录页', 'happy: payload round-trips')
+  check(app.setDraftCalls.length === 0, 'happy: input is untouched before confirmation')
+  check(textOf(app.tree()).includes('预览增强后的提示词'), 'happy: preview dialog opens')
+  check(textOf(app.tree()).includes('## 增强版'), 'happy: preview shows the result')
+  await app.clickByText('应用增强结果')
   check(app.setDraftCalls[0] === '## 增强版', 'happy: draft replaced')
   const labels = app.buttons().map((b) => b.text)
   check(labels.some((label) => label.includes('撤销')), 'happy: undo offered', labels.join('|'))
@@ -294,6 +374,7 @@ await scenario('multi-line drafts keep their structure', async () => {
 await scenario('undo restores the previous text', async () => {
   const app = await mount({ draft: '原文' })
   await app.click(0)
+  await app.clickByText('应用增强结果')
   await app.clickByText('撤销')
   check(app.store.draft === '原文', 'undo: original restored', app.store.draft)
 })
@@ -308,9 +389,19 @@ await scenario('text typed while waiting is never overwritten', async () => {
   })
   await real.click(0)
   check(real.setDraftCalls.length === 0, 'conflict: draft untouched')
+  check(textOf(real.tree()).includes('应用后会覆盖'), 'conflict: warns before applying over newer text')
   check(real.buttons().some((b) => b.text.includes('应用增强结果')), 'conflict: result held for a decision')
   await real.clickByText('应用增强结果')
   check(real.store.draft === '## 增强版', 'conflict: applying replaces the newer text on purpose')
+})
+
+await scenario('discarding a preview keeps the original draft', async () => {
+  const app = await mount({ draft: '原文' })
+  await app.click(0)
+  await app.clickByText('放弃')
+  check(app.setDraftCalls.length === 0, 'discard: draft untouched')
+  check(!textOf(app.tree()).includes('预览增强后的提示词'), 'discard: preview dialog closes')
+  check(app.buttons()[0].text.includes('已放弃'), 'discard: status shown', app.buttons()[0].text)
 })
 
 await scenario('truncated results say so', async () => {
@@ -319,7 +410,7 @@ await scenario('truncated results say so', async () => {
     execute: async () => ({ ok: true, value: { result: { kind: 'success', text: '## 截断版', truncated: true } } }),
   })
   await app.click(0)
-  check(app.buttons()[0].text.includes('截断'), 'truncated: warning shown', app.buttons()[0].text)
+  check(textOf(app.tree()).includes('截断'), 'truncated: warning shown in the preview')
 })
 
 await scenario('host errors surface on the button', async () => {
@@ -329,6 +420,20 @@ await scenario('host errors surface on the button', async () => {
   })
   await app.click(0)
   check(app.buttons()[0].text.includes('模型不可用'), 'error: message shown', app.buttons()[0].text)
+})
+
+await scenario('known host errors follow the language', async () => {
+  const locale = makeLocale('en')
+  const app = await mount({
+    draft: '写点东西',
+    locale,
+    execute: async () => ({ ok: true, value: { result: { kind: 'error', text: '增强失败：还没有选择模型，请先选择' } } }),
+  })
+  await app.click(0)
+  check(app.buttons()[0].text.includes('No model selected'), 'error: English translation shown', app.buttons()[0].text)
+  locale.setActive('zh')
+  await app.flush()
+  check(app.buttons()[0].text.includes('还没有选择模型'), 'error: same notice switches to Chinese', app.buttons()[0].text)
 })
 
 await scenario('a missing enhance callback disables the button', async () => {
@@ -356,6 +461,37 @@ await scenario('cancel stops waiting and tells the host', async () => {
   check(app.buttons()[0].text.includes('已取消'), 'cancel: status shown', app.buttons()[0].text)
 })
 
+await scenario('Ctrl+Shift+E starts enhancement', async () => {
+  const app = await mount({ draft: '快捷键测试' })
+  app.tree()
+  let prevented = false
+  await app.pressKey({
+    key: 'E', ctrlKey: true, shiftKey: true, altKey: false, metaKey: false, repeat: false,
+    preventDefault() { prevented = true },
+  })
+  check(app.executeCalls.length === 1, 'shortcut: command sent')
+  check(prevented, 'shortcut: default browser action prevented')
+  check(textOf(app.tree()).includes('预览增强后的提示词'), 'shortcut: preview opens')
+})
+
+await scenario('preview streams partial text and restores protected tokens', async () => {
+  let resolveExec
+  const pending = new Promise((resolve) => { resolveExec = resolve })
+  const app = await mount({
+    draft: '参考 @src/a.ts',
+    execute: () => pending,
+    onFetch: (url) => (String(url).includes('/job/')
+      ? { ok: true, job: { text: '生成中的 [[DSH_PRESERVE_0]]', reasoning: false, tokens: ['@src/a.ts'], done: false } }
+      : SETTINGS_PAYLOAD),
+  })
+  const clicking = app.click(0)
+  await app.flush()
+  check(textOf(app.tree()).includes('生成中的 @src/a.ts'), 'stream: partial preview restored', textOf(app.tree()).slice(0, 220))
+  resolveExec({ ok: true, value: { result: { kind: 'success', text: '最终 @src/a.ts' } } })
+  await clicking
+  check(textOf(app.tree()).includes('最终 @src/a.ts'), 'stream: final result shown')
+})
+
 await scenario('settings dialog reads and writes the host API', async () => {
   const app = await mount({ draft: 'x' })
   await app.click(1)
@@ -364,7 +500,9 @@ await scenario('settings dialog reads and writes the host API', async () => {
   check(areas.length === 1, 'settings: prompt textarea rendered')
   check(areas[0].node.props.value === '自定义提示词', 'settings: saved prompt loaded', String(areas[0].node.props.value))
   const selects = nodes(app.tree(), 'select')
-  check(selects.length === 1 && selects[0].node.props.value === 'low', 'settings: effort loaded')
+  check(selects.length === 2, 'settings: strength and effort selects rendered')
+  check(selects[0].node.props.value === 'detailed', 'settings: strength loaded', selects[0].node.props.value)
+  check(selects[1].node.props.value === 'low', 'settings: effort loaded')
   check(app.fetches.length === 1 && app.fetches[0].url === '/prompt-enhancer/api/settings', 'settings: read via API', app.fetches[0].url)
 
   const save = nodes(app.tree(), 'button').find((b) => b.text === '保存')
@@ -376,6 +514,7 @@ await scenario('settings dialog reads and writes the host API', async () => {
   check(Boolean(post), 'settings: write via API')
   const body = JSON.parse(post.init.body)
   check(body.prompt === '自定义提示词' && body.reasoningEffort === 'low', 'settings: current values posted')
+  check(body.strength === 'detailed', 'settings: strength posted')
   check(body.timeoutMs === 90000 && body.maxOutputTokens === 1024, 'settings: numbers posted as stored', JSON.stringify(body))
 })
 
@@ -392,6 +531,12 @@ await scenario('settings dialog reports a failed load', async () => {
 
 await scenario('locale dictionaries cover both languages', async () => {
   const app = await mount({ draft: 'x' })
+  check(Array.isArray(app.inject) && app.inject.includes('locale'), 'locale: client waits for the locale service')
+  const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
+  check(
+    manifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-locale'),
+    'locale: client manifest loads the locale service first'
+  )
   check(typeof app.opts.locale === 'string' && app.opts.locale === 'prompt-enhancer', 'locale: slot declares its namespace')
   const zhKeys = [...source.matchAll(/^\s{8}(\w+):/gm)].map((match) => match[1])
   check(zhKeys.length > 20, 'locale: dictionary entries found', String(zhKeys.length))
@@ -399,6 +544,40 @@ await scenario('locale dictionaries cover both languages', async () => {
   for (const key of ['enhance', 'busy', 'cancel', 'settingsTitle', 'save', 'saved']) {
     check(enBlock.includes(key + ':'), 'locale: en has ' + key)
   }
+})
+
+await scenario('follows the DSH locale and switches live', async () => {
+  const locale = makeLocale('en')
+  const app = await mount({ draft: 'x', locale })
+  app.tree()
+  check(app.buttons()[0].text === 'Enhance prompt', 'locale: English button label', app.buttons()[0].text)
+  locale.setActive('zh')
+  await app.flush()
+  check(app.buttons()[0].text === '增强提示词', 'locale: live switch to Chinese', app.buttons()[0].text)
+  locale.setActive('en')
+  await app.flush()
+  check(app.buttons()[0].text === 'Enhance prompt', 'locale: live switch back to English', app.buttons()[0].text)
+})
+
+await scenario('status messages follow a live language switch', async () => {
+  const locale = makeLocale('zh')
+  const app = await mount({ draft: '   ', locale })
+  await app.click(0)
+  check(app.buttons()[0].text.includes('请先输入内容'), 'status: Chinese shown first', app.buttons()[0].text)
+  locale.setActive('en')
+  await app.flush()
+  check(app.buttons()[0].text === 'Type something first', 'status: same notice repainted in English', app.buttons()[0].text)
+})
+
+await scenario('an open settings dialog switches language live', async () => {
+  const locale = makeLocale('en')
+  const app = await mount({ draft: 'x', locale })
+  await app.click(1)
+  await app.flush()
+  check(textOf(app.tree()).includes('Prompt enhancer settings'), 'settings: English title', textOf(app.tree()).slice(0, 80))
+  locale.setActive('zh')
+  await app.flush()
+  check(textOf(app.tree()).includes('提示词增强设置'), 'settings: live switch to Chinese', textOf(app.tree()).slice(0, 80))
 })
 
 console.log(failures ? `\n${failures} scenario(s) FAILED` : '\nall scenarios passed')

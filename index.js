@@ -21,6 +21,9 @@ import path from 'node:path'
 const COMMAND_NAME = 'enhance'
 const CANCEL_INPUT = '__cancel__'
 const API_PREFIX = '/prompt-enhancer/api'
+const JOB_ID_RE = /^[A-Za-z0-9_-]{1,64}$/
+const JOB_TTL_MS = 60000
+const MAX_JOBS = 16
 
 // The Client sends the draft as one command line, because a session command is
 // the Host entry point a Web plugin is meant to call. A command line is a
@@ -76,11 +79,23 @@ export const BUILTIN_PROMPT = `# 提示词增强器 Meta-Prompt vNext
 /** Reasoning efforts the settings dialog offers ('' = leave it to the model). */
 export const EFFORTS = ['', 'off', 'low', 'medium', 'high']
 
+/** Length presets. `auto` keeps the Meta-Prompt's own complexity detection. */
+export const STRENGTHS = ['auto', 'concise', 'standard', 'detailed']
+
+const STRENGTH_GUIDANCE = {
+  concise: '\n\n【本次篇幅要求】用户选择了「简洁」：只保留最必要的 3 节以内，总长控制在 250 字以内；不要写背景、默认假设和可补充信息。即使原任务较复杂，也优先压缩。',
+  standard: '\n\n【本次篇幅要求】用户选择了「标准」：按标准结构输出，总长控制在 400 字以内，只保留真正承载信息的 3-4 个板块。',
+  detailed: '\n\n【本次篇幅要求】用户选择了「详细」：使用完整结构，包含所有必要板块、执行步骤和验收标准，篇幅不设上限，但每一节都必须有具体可执行信息，不许注水。',
+}
+
+const PRESERVE_GUIDANCE = '\n\n【受保护内容】用户消息里的 [[DSH_PRESERVE_数字]] 是必须原样保留的占位符，分别代表 @文件、/命令 等特殊内容。不要翻译、改写、删除或解释这些占位符，按原位置原样输出。'
+
 export const DEFAULTS = Object.freeze({
   // Empty = use BUILTIN_PROMPT, so an upgrade can improve the shipped prompt
   // without silently discarding a user's custom one.
   prompt: '',
   reasoningEffort: 'off',
+  strength: 'auto',
   timeoutMs: 60000,
   maxOutputTokens: 0,
 })
@@ -100,9 +115,11 @@ export function normalizeSettings(raw) {
   const input = raw && typeof raw === 'object' ? raw : {}
   const prompt = typeof input.prompt === 'string' ? input.prompt.slice(0, 20000) : DEFAULTS.prompt
   const effort = EFFORTS.includes(input.reasoningEffort) ? input.reasoningEffort : DEFAULTS.reasoningEffort
+  const strength = STRENGTHS.includes(input.strength) ? input.strength : DEFAULTS.strength
   return {
     prompt,
     reasoningEffort: effort,
+    strength,
     timeoutMs: clampInt(input.timeoutMs, 5000, 600000, DEFAULTS.timeoutMs),
     maxOutputTokens: clampInt(input.maxOutputTokens, 0, 16384, DEFAULTS.maxOutputTokens),
   }
@@ -136,7 +153,9 @@ export function saveSettings(patch) {
 
 export function systemPrompt(settings) {
   const custom = settings && typeof settings.prompt === 'string' ? settings.prompt.trim() : ''
-  return custom || BUILTIN_PROMPT
+  const base = custom || BUILTIN_PROMPT
+  const strength = settings && STRENGTHS.includes(settings.strength) ? settings.strength : 'auto'
+  return base + (STRENGTH_GUIDANCE[strength] || '')
 }
 
 function decodeInput(rawInput) {
@@ -160,6 +179,80 @@ function decodeInput(rawInput) {
   } catch {
     return line
   }
+}
+
+/** Split the optional client job id from the command input. */
+export function parseJobInput(rawInput) {
+  const line = typeof rawInput === 'string' ? rawInput.trim() : ''
+  const match = /^job:([A-Za-z0-9_-]{1,64})\s+([\s\S]+)$/.exec(line)
+  if (!match) return { jobId: '', input: line }
+  return { jobId: match[1], input: match[2] }
+}
+
+/**
+ * Keep @file mentions and /commands out of the model's reach by swapping them
+ * for placeholders. The model is told to copy placeholders through unchanged,
+ * then restoreProtected puts the exact original tokens back.
+ */
+export function protectText(raw) {
+  const tokens = []
+  const indexes = new Map()
+  const text = String(raw || '').replace(/(^|[^\w])(@[^\s@]+|\/[A-Za-z_][^\s]*)/g, (whole, lead, token) => {
+    let index = indexes.get(token)
+    if (index === undefined) {
+      index = tokens.length
+      tokens.push(token)
+      indexes.set(token, index)
+    }
+    return lead + `[[DSH_PRESERVE_${index}]]`
+  })
+  return { text, tokens }
+}
+
+export function restoreProtected(text, tokens) {
+  let out = String(text || '')
+  if (!Array.isArray(tokens) || tokens.length === 0) return out
+  const seen = new Set()
+  out = out.replace(/\[\[\s*DSH[_-]?PRESERVE[_-]?(\d+)\s*\]\]/gi, (whole, index) => {
+    const token = tokens[Number(index)]
+    if (typeof token !== 'string') return whole
+    seen.add(Number(index))
+    return token
+  })
+  const missing = tokens.filter((token, index) => !seen.has(index))
+  if (missing.length > 0) out = (out ? out + '\n\n' : '') + missing.join(' ')
+  return out
+}
+
+const jobs = new Map()
+
+function pruneJobs(now) {
+  for (const [id, job] of jobs) {
+    if (now - job.updatedAt > JOB_TTL_MS) jobs.delete(id)
+  }
+  if (jobs.size <= MAX_JOBS) return
+  const oldest = Array.from(jobs.entries()).sort((a, b) => a[1].updatedAt - b[1].updatedAt)
+  while (jobs.size > MAX_JOBS) jobs.delete(oldest.shift()[0])
+}
+
+function publishJob(jobId, patch) {
+  if (!jobId || !JOB_ID_RE.test(jobId)) return
+  const now = Date.now()
+  const job = jobs.get(jobId) || { text: '', reasoning: '', tokens: [], done: false, updatedAt: now }
+  Object.assign(job, patch || {}, { updatedAt: now })
+  jobs.set(jobId, job)
+  pruneJobs(now)
+}
+
+export function readJob(jobId) {
+  if (!jobId || !JOB_ID_RE.test(jobId)) return undefined
+  const job = jobs.get(jobId)
+  if (!job) return undefined
+  if (Date.now() - job.updatedAt > JOB_TTL_MS) {
+    jobs.delete(jobId)
+    return undefined
+  }
+  return job
 }
 
 /**
@@ -287,13 +380,17 @@ export function thinkingRoomBudget(raw) {
  * @param settings   explicit settings (tests); defaults to the saved file
  */
 export async function enhance(ctx, invocation, settings) {
-  const raw = decodeInput(invocation && invocation.rawInput)
+  const parsed = parseJobInput(invocation && invocation.rawInput)
+  const jobId = parsed.jobId
+  const raw = decodeInput(parsed.input)
   if (raw === CANCEL_INPUT) {
     const cancelled = cancelInflight()
     return { kind: 'success', text: '', cancelled }
   }
   if (!raw) {
-    return { kind: 'error', text: '请先在输入框里写点内容，再点增强。' }
+    const result = { kind: 'error', text: '请先在输入框里写点内容，再点增强。' }
+    publishJob(jobId, { done: true })
+    return result
   }
 
   const conf = normalizeSettings(settings || readSettings())
@@ -302,7 +399,24 @@ export async function enhance(ctx, invocation, settings) {
   try {
     route = resolveRoute(ctx, invocation && invocation.agent)
   } catch (error) {
-    return { kind: 'error', text: `增强失败：${error && error.message ? error.message : String(error)}` }
+    const result = { kind: 'error', text: `增强失败：${error && error.message ? error.message : String(error)}` }
+    publishJob(jobId, { done: true })
+    return result
+  }
+
+  const protection = protectText(raw)
+  const tokens = protection.tokens
+  publishJob(jobId, { text: '', reasoning: '', tokens, done: false })
+  const finish = (result) => {
+    if (jobId) {
+      publishJob(jobId, {
+        text: result && typeof result.text === 'string' ? result.text : '',
+        reasoning: '',
+        tokens,
+        done: true,
+      })
+    }
+    return result
   }
 
   const effort = conf.reasoningEffort
@@ -348,8 +462,9 @@ export async function enhance(ctx, invocation, settings) {
   }
 
   // A hand-built user message is allowed for a one-shot: it needs no identity
-  // or source, just the text the user typed.
-  const messages = [{ role: 'user', content: [{ type: 'text', text: raw }] }]
+  // or source, just the text the user typed. @file mentions and /commands are
+  // swapped for placeholders first, so the model cannot rewrite or drop them.
+  const messages = [{ role: 'user', content: [{ type: 'text', text: protection.text }] }]
 
   try {
     if (typeof signal.throwIfAborted === 'function') signal.throwIfAborted()
@@ -370,7 +485,7 @@ export async function enhance(ctx, invocation, settings) {
     const options = {
       ...(call && call.config ? call.config : {}),
       messages,
-      system: systemPrompt(conf),
+      system: systemPrompt(conf) + (tokens.length > 0 ? PRESERVE_GUIDANCE : ''),
       ...(signal ? { signal } : {}),
     }
 
@@ -378,31 +493,32 @@ export async function enhance(ctx, invocation, settings) {
     try {
       for await (const chunk of call.stream(options)) {
         sink.push(chunk)
+        publishJob(jobId, { text: sink.state.text, reasoning: sink.state.reasoning, tokens, done: false })
         if (signal.aborted) break
       }
     } catch (error) {
       const partial = sink.state.text.trim()
-      if (partial) return { kind: 'success', text: partial, interrupted: true }
+      if (partial) return finish({ kind: 'success', text: restoreProtected(partial, tokens), interrupted: true })
       throw error
     }
 
     if (signal.aborted) {
       const partial = sink.state.text.trim()
-      if (partial) return { kind: 'success', text: partial, interrupted: true }
-      return {
+      if (partial) return finish({ kind: 'success', text: restoreProtected(partial, tokens), interrupted: true })
+      return finish({
         kind: 'error',
         text: timedOut
           ? `等了 ${Math.round(conf.timeoutMs / 1000)} 秒还没结果，已停止。可以在设置里把超时调大。`
           : cancelled ? '已取消。' : '已停止。',
-      }
+      })
     }
 
     const kind = finishKind(sink.state.finish)
     if (kind === 'aborted' || kind === 'error') {
       const partial = sink.state.text.trim()
-      if (partial) return { kind: 'success', text: partial, interrupted: true }
+      if (partial) return finish({ kind: 'success', text: restoreProtected(partial, tokens), interrupted: true })
       const failure = sink.state.finish && sink.state.finish.failure ? sink.state.finish.failure : {}
-      return { kind: 'error', text: failure.message || `模型生成中断（${kind}）` }
+      return finish({ kind: 'error', text: failure.message || `模型生成中断（${kind}）` })
     }
 
     const text = sink.state.text.trim()
@@ -411,26 +527,27 @@ export async function enhance(ctx, invocation, settings) {
       // back as the prompt: explain the situation with an actionable hint
       // instead of the misleading generic "nothing returned" error.
       if (sink.state.reasoning.trim()) {
-        return {
+        return finish({
           kind: 'error',
           reasonOnly: true,
           text: '模型只输出了思考过程，没有给出提示词正文。请在设置里把「思考强度」调低或关闭，并适当调大输出上限后重试。',
-        }
+        })
       }
-      return { kind: 'error', text: '增强没有返回内容，请稍后重试。' }
+      return finish({ kind: 'error', text: '增强没有返回内容，请稍后重试。' })
     }
     // 'max-tokens' means the model hit the output ceiling: the text stops
     // mid-sentence. Return it (a partial prompt still helps) but say so,
     // instead of a cheerful success over a cut-off result.
-    if (kind === 'max-tokens') return { kind: 'success', text, truncated: true }
-    return { kind: 'success', text }
+    const restored = restoreProtected(text, tokens)
+    if (kind === 'max-tokens') return finish({ kind: 'success', text: restored, truncated: true })
+    return finish({ kind: 'success', text: restored })
   } catch (error) {
     const message = error && error.message ? error.message : String(error)
-    if (timedOut) return { kind: 'error', text: `等了 ${Math.round(conf.timeoutMs / 1000)} 秒还没结果，已停止。可以在设置里把超时调大。` }
+    if (timedOut) return finish({ kind: 'error', text: `等了 ${Math.round(conf.timeoutMs / 1000)} 秒还没结果，已停止。可以在设置里把超时调大。` })
     // The Cancel button aborts the controller directly (via cancelInflight), so
     // the local flag stays false; an abort that is not the timeout is a cancel.
-    if (cancelled || signal.aborted) return { kind: 'error', text: '已取消。', cancelled: true }
-    return { kind: 'error', text: `增强失败：${message}` }
+    if (cancelled || signal.aborted) return finish({ kind: 'error', text: '已取消。', cancelled: true })
+    return finish({ kind: 'error', text: `增强失败：${message}` })
   } finally {
     clearTimeout(timer)
     inflight.delete(controller)
@@ -493,12 +610,28 @@ export function registerSettingsApi(ctx) {
               defaults: DEFAULTS,
               builtinPrompt: BUILTIN_PROMPT,
               efforts: EFFORTS,
+              strengths: STRENGTHS,
             })
           }
           if (req.method === 'POST' && sub === '/settings') {
             const body = await readBody(req)
             const settings = saveSettings(body)
             return sendJson(res, 200, { ok: true, settings })
+          }
+          const jobMatch = /^\/job\/([A-Za-z0-9_-]{1,64})$/.exec(sub)
+          if (req.method === 'GET' && jobMatch) {
+            const job = readJob(jobMatch[1])
+            if (!job) return sendJson(res, 404, { ok: false, error: '任务不存在或已过期' })
+            return sendJson(res, 200, {
+              ok: true,
+              job: {
+                text: job.text,
+                reasoning: job.reasoning.length > 0,
+                tokens: job.tokens,
+                done: job.done,
+                updatedAt: job.updatedAt,
+              },
+            })
           }
           return sendJson(res, 404, { ok: false, error: '没有这个接口' })
         } catch (error) {
@@ -523,8 +656,8 @@ export function apply(ctx, config) {
     c.commands.register({
       definitionId: 'dsh-prompt-enhancer',
       name: COMMAND_NAME,
-      description: '把输入的大白话改写成结构化的增强提示词（AI 增强）',
-      input: { hint: '输入你想增强的文字' },
+      description: '把输入的大白话改写成结构化的增强提示词（AI 增强） / Rewrite into a structured, enhanced prompt (AI)',
+      input: { hint: '输入你想增强的文字 / Type the text you want to enhance' },
       handler: (invocation) => enhance(ctx, invocation),
     })
   })

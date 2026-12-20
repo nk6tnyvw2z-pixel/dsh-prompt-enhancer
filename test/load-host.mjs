@@ -8,12 +8,14 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { readFile } from 'node:fs/promises'
+import { fileURLToPath } from 'node:url'
 
-export const SOURCE_PATH = 'D:/DSH/prompt-enhancer-bundle/index.js'
+export const SOURCE_PATH = fileURLToPath(new URL('../index.js', import.meta.url))
 
 const EXPORTS = [
-  'BUILTIN_PROMPT', 'EFFORTS', 'DEFAULTS', 'normalizeSettings', 'settingsFile',
+  'BUILTIN_PROMPT', 'EFFORTS', 'STRENGTHS', 'DEFAULTS', 'normalizeSettings', 'settingsFile',
   'readSettings', 'saveSettings', 'systemPrompt', 'decodeInput',
+  'parseJobInput', 'protectText', 'restoreProtected', 'readJob',
   'estimateMaxTokens', 'supportsEffort', 'cancelInflight', 'resolveRoute',
   'collector', 'enhance', 'registerSettingsApi', 'apply', 'inject',
 ]

@@ -47,6 +47,21 @@ window.__ModuleLoader__.load({
         undone: '已恢复原来的内容',
         settings: '设置',
         settingsTitle: '提示词增强设置',
+        strengthLabel: '增强详细程度',
+        strengthAuto: '自动（按内容判断）',
+        strengthConcise: '简洁',
+        strengthStandard: '标准',
+        strengthDetailed: '详细',
+        previewTitle: '预览增强后的提示词',
+        previewGenerating: '正在生成…',
+        previewThinking: '模型思考中…',
+        previewReady: '预览已生成，确认后才会替换输入框',
+        previewEdited: '你在生成期间修改了输入框，应用后会覆盖你后来写的内容',
+        previewEmpty: '还没有生成内容…',
+        discard: '放弃',
+        discarded: '已放弃本次增强',
+        shortcutLabel: 'Ctrl+Shift+E',
+        shortcutHint: '按 Ctrl+Shift+E 也可以增强提示词',
         promptLabel: '提示词（留空＝使用内置提示词）',
         promptPlaceholder: '留空即使用内置提示词。填写后会完全替换它。',
         fillBuiltin: '填入内置提示词',
@@ -68,6 +83,14 @@ window.__ModuleLoader__.load({
         enhanceHint: '用 AI 把当前输入改写成结构化的增强提示词',
         cancelHint: '停止这次增强',
         settingsHint: '打开提示词增强的设置',
+        errNoModel: '还没有选择模型，请先在输入框上方选一个模型再点增强',
+        errTimeout: '等待超时，已停止；可以在设置里把超时调大',
+        errStopped: '已停止',
+        errReasonOnly: '模型只输出了思考过程，没有给出提示词正文；请在设置里把「推理档位」调低或关闭，并适当调大输出上限后重试',
+        errNoText: '增强没有返回内容，请稍后重试',
+        errCommand: '增强命令执行失败',
+        errNotRegistered: '增强命令未注册，请重启 DSH',
+        errUnknown: '未知错误',
       },
       en: {
         enhance: 'Enhance prompt',
@@ -87,6 +110,21 @@ window.__ModuleLoader__.load({
         undone: 'Original text restored',
         settings: 'Settings',
         settingsTitle: 'Prompt enhancer settings',
+        strengthLabel: 'Enhancement detail',
+        strengthAuto: 'Auto (judge from the text)',
+        strengthConcise: 'Concise',
+        strengthStandard: 'Standard',
+        strengthDetailed: 'Detailed',
+        previewTitle: 'Enhanced prompt preview',
+        previewGenerating: 'Generating…',
+        previewThinking: 'Model is thinking…',
+        previewReady: 'Preview ready — the input changes only after you confirm',
+        previewEdited: 'You changed the input while this was generated. Applying will replace your newer text.',
+        previewEmpty: 'Nothing generated yet…',
+        discard: 'Discard',
+        discarded: 'Enhancement discarded',
+        shortcutLabel: 'Ctrl+Shift+E',
+        shortcutHint: 'Ctrl+Shift+E also enhances the prompt',
         promptLabel: 'Prompt (empty = built-in)',
         promptPlaceholder: 'Leave empty to use the built-in prompt.',
         fillBuiltin: 'Fill with built-in prompt',
@@ -108,10 +146,18 @@ window.__ModuleLoader__.load({
         enhanceHint: 'Rewrite the current input as a structured prompt',
         cancelHint: 'Stop this enhancement',
         settingsHint: 'Open prompt-enhancer settings',
+        errNoModel: 'No model selected. Pick a model above the input box, then enhance.',
+        errTimeout: 'Timed out. You can raise the timeout in settings.',
+        errStopped: 'Stopped.',
+        errReasonOnly: 'The model returned only reasoning, not a prompt. Lower or turn off reasoning effort in settings and raise the output limit, then try again.',
+        errNoText: 'The enhancer returned nothing. Try again.',
+        errCommand: 'The enhancement command failed.',
+        errNotRegistered: 'The enhance command is not registered. Restart DSH.',
+        errUnknown: 'Unknown error.',
       },
     }
 
-    function makeT(bound) {
+    function makeT(bound, getSnapshot) {
       return function t(key) {
         if (typeof bound === 'function') {
           try {
@@ -121,8 +167,80 @@ window.__ModuleLoader__.load({
             // fall through to the local table
           }
         }
-        const table = STRINGS.zh
-        return table[key] || key
+        let table = STRINGS.zh
+        try {
+          const snapshot = typeof getSnapshot === 'function' ? getSnapshot() : null
+          const active = snapshot && typeof snapshot.active === 'string' ? snapshot.active : ''
+          if (/^en(?:[-_]|$)/i.test(active)) table = STRINGS.en
+        } catch {
+          // keep the built-in Chinese table when no locale snapshot exists
+        }
+        return table[key] || STRINGS.en[key] || key
+      }
+    }
+
+    // The Host sends its error text in one fixed language; map the known
+    // messages to a translation key so an English UI never shows a Chinese
+    // failure notice, and the notice still follows a live language switch.
+    function hostErrorNotice(message) {
+      const text = String(message || '').trim()
+      if (!text) return { suffixKey: 'errUnknown' }
+      if (/^等了\s*\d+\s*秒还没结果/.test(text)) return { suffixKey: 'errTimeout' }
+      if (text === '已取消。' || text === 'aborted') return { statusKey: 'cancelled' }
+      if (text === '已停止。') return { suffixKey: 'errStopped' }
+      if (text.indexOf('模型只输出了思考过程') === 0) return { suffixKey: 'errReasonOnly' }
+      if (text.indexOf('增强没有返回内容') === 0) return { suffixKey: 'errNoText' }
+      if (text.indexOf('还没有选择模型') !== -1) return { suffixKey: 'errNoModel' }
+      if (text.indexOf('增强命令未注册') === 0) return { suffixKey: 'errNotRegistered' }
+      if (text === '命令执行失败') return { suffixKey: 'errCommand' }
+      if (text === '增强失败' || text === '增强失败：') return {}
+      const detail = text.replace(/^增强失败：/, '')
+      return { detail: detail || text }
+    }
+
+    // The Host swaps @files and /commands for placeholders before the model
+    // call. Streaming chunks still contain those placeholders; put the real
+    // tokens back for the preview.
+    function restoreProtectedText(text, tokens) {
+      let out = String(text || '')
+      if (!Array.isArray(tokens) || tokens.length === 0) return out
+      out = out.replace(/\[\[\s*DSH[_-]?PRESERVE[_-]?(\d+)\s*\]\]/gi, (whole, index) => {
+        const token = tokens[Number(index)]
+        return typeof token === 'string' ? token : whole
+      })
+      return out
+    }
+
+    function pollJob(jobId, signal, onJob) {
+      let stopped = false
+      let timer = 0
+      async function tick() {
+        if (stopped) return
+        try {
+          const response = await fetch(API + '/job/' + encodeURIComponent(jobId), {
+            method: 'GET',
+            cache: 'no-store',
+            signal,
+          })
+          if (response && response.ok) {
+            const payload = await response.json()
+            if (payload && payload.ok && payload.job && !stopped) {
+              const job = payload.job
+              onJob({
+                text: restoreProtectedText(job.text || '', job.tokens),
+                reasoning: job.reasoning === true,
+              })
+            }
+          }
+        } catch {
+          // Polling is best-effort; the command result is the source of truth.
+        }
+        if (!stopped) timer = window.setTimeout(tick, 180)
+      }
+      tick()
+      return function stop() {
+        stopped = true
+        window.clearTimeout(timer)
       }
     }
 
@@ -212,6 +330,7 @@ window.__ModuleLoader__.load({
       const [builtinPrompt, setBuiltinPrompt] = useState('')
       const [prompt, setPrompt] = useState('')
       const [effort, setEffort] = useState('off')
+      const [strength, setStrength] = useState('auto')
       const [timeoutSec, setTimeoutSec] = useState('60')
       const [maxTokens, setMaxTokens] = useState('0')
       const [busy, setBusy] = useState(false)
@@ -226,6 +345,7 @@ window.__ModuleLoader__.load({
           setBuiltinPrompt(typeof payload.builtinPrompt === 'string' ? payload.builtinPrompt : '')
           setPrompt(typeof settings.prompt === 'string' ? settings.prompt : '')
           setEffort(typeof settings.reasoningEffort === 'string' ? settings.reasoningEffort : 'off')
+          setStrength(typeof settings.strength === 'string' ? settings.strength : 'auto')
           setTimeoutSec(String(Math.round((Number(settings.timeoutMs) || 60000) / 1000)))
           setMaxTokens(String(Number(settings.maxOutputTokens) || 0))
           setLoaded(true)
@@ -253,6 +373,7 @@ window.__ModuleLoader__.load({
         const patch = {
           prompt,
           reasoningEffort: effort,
+          strength,
           timeoutMs: Math.round((Number.isFinite(seconds) ? seconds : 60) * 1000),
           maxOutputTokens: Number(maxTokens) || 0,
         }
@@ -260,6 +381,7 @@ window.__ModuleLoader__.load({
           const settings = payload.settings || {}
           setPrompt(typeof settings.prompt === 'string' ? settings.prompt : prompt)
           setEffort(typeof settings.reasoningEffort === 'string' ? settings.reasoningEffort : effort)
+          setStrength(typeof settings.strength === 'string' ? settings.strength : strength)
           setTimeoutSec(String(Math.round((Number(settings.timeoutMs) || 60000) / 1000)))
           setMaxTokens(String(Number(settings.maxOutputTokens) || 0))
           setNotice(t('saved'))
@@ -274,6 +396,7 @@ window.__ModuleLoader__.load({
       function onReset() {
         setPrompt('')
         setEffort('off')
+        setStrength('auto')
         setTimeoutSec('60')
         setMaxTokens('0')
         setNotice('')
@@ -299,6 +422,19 @@ window.__ModuleLoader__.load({
               onClick: function () { setPrompt(builtinPrompt) },
               style: Object.assign({}, baseStyle, { padding: '0 7px', fontSize: 11 }),
             }, t('fillBuiltin'))
+          )
+        ))
+        rows.push(h('div', { key: 'strength', style: { marginBottom: 12 } },
+          h('label', { style: labelStyle }, t('strengthLabel')),
+          h('select', {
+            value: strength,
+            onChange: function (event) { setStrength(event.target.value) },
+            style: fieldStyle,
+          },
+            h('option', { value: 'auto' }, t('strengthAuto')),
+            h('option', { value: 'concise' }, t('strengthConcise')),
+            h('option', { value: 'standard' }, t('strengthStandard')),
+            h('option', { value: 'detailed' }, t('strengthDetailed'))
           )
         ))
         rows.push(h('div', { key: 'effort', style: { marginBottom: 12 } },
@@ -395,6 +531,91 @@ window.__ModuleLoader__.load({
       return overlay
     }
 
+    function PreviewDialog(props) {
+      const t = props.t
+      const preview = props.preview
+      if (!preview) return null
+      let status = t('previewGenerating')
+      if (preview.busy && preview.reasoning && !preview.text) status = t('previewThinking')
+      else if (!preview.busy) status = t('previewReady')
+      const notes = []
+      if (!preview.busy && preview.truncated) {
+        notes.push(h('div', { key: 'truncated', style: { fontSize: 12, color: 'var(--dsw-alias-fg-warning, #8a5a00)', marginTop: 6 } }, t('doneTruncated')))
+      }
+      if (!preview.busy && preview.interrupted) {
+        notes.push(h('div', { key: 'interrupted', style: { fontSize: 12, color: 'var(--dsw-alias-fg-warning, #8a5a00)', marginTop: 6 } }, t('doneInterrupted')))
+      }
+      if (!preview.busy && props.draftChanged) {
+        notes.push(h('div', { key: 'edited', style: { fontSize: 12, color: 'var(--dsw-alias-fg-danger, #c0392b)', marginTop: 6 } }, t('previewEdited')))
+      }
+      const actions = preview.busy
+        ? h('button', {
+            type: 'button',
+            onClick: props.onCancel,
+            style: baseStyle,
+          }, t('cancel'))
+        : [
+            h('button', {
+              key: 'discard',
+              type: 'button',
+              onClick: props.onDiscard,
+              style: baseStyle,
+            }, t('discard')),
+            h('button', {
+              key: 'apply',
+              type: 'button',
+              onClick: props.onApply,
+              style: Object.assign({}, baseStyle, {
+                fontWeight: 600,
+                color: 'var(--dsw-alias-fg-inverse, #fff)',
+                background: 'var(--dsw-alias-bg-inverse, #2f6feb)',
+                borderColor: 'transparent',
+              }),
+            }, t('apply')),
+          ]
+      const panel = h('div', {
+        role: 'dialog',
+        'aria-modal': 'true',
+        'aria-label': t('previewTitle'),
+        'aria-busy': preview.busy ? 'true' : 'false',
+        style: {
+          width: 'min(720px, calc(100vw - 32px))',
+          maxHeight: 'calc(100vh - 64px)',
+          overflow: 'auto',
+          padding: 16,
+          borderRadius: 10,
+          background: 'var(--dsw-alias-bg-elevated, var(--dsw-alias-bg-primary, #ffffff))',
+          color: 'var(--dsw-alias-fg-primary, inherit)',
+          boxShadow: '0 12px 40px rgba(0,0,0,.35)',
+          display: 'flex', flexDirection: 'column',
+        },
+      },
+        h('div', { style: { fontSize: 14, fontWeight: 700, marginBottom: 8 } }, t('previewTitle')),
+        h('div', { style: { fontSize: 12, opacity: 0.75, marginBottom: 8 } }, status),
+        h('textarea', {
+          readOnly: true,
+          value: preview.text || '',
+          placeholder: preview.busy ? t('previewEmpty') : '',
+          rows: 14,
+          style: Object.assign({}, fieldStyle, { resize: 'vertical', minHeight: 180, maxHeight: '50vh' }),
+        }),
+        notes.length > 0 ? h('div', null, notes) : null,
+        h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 12 } }, actions)
+      )
+      const overlay = h('div', {
+        style: {
+          position: 'fixed', inset: 0, zIndex: 10001,
+          background: 'rgba(0,0,0,.42)',
+          display: 'flex', alignItems: 'center', justifyContent: 'center',
+          padding: 16,
+        },
+      }, panel)
+      if (ReactDom && typeof ReactDom.createPortal === 'function' && typeof document !== 'undefined') {
+        return ReactDom.createPortal(overlay, document.body)
+      }
+      return overlay
+    }
+
     // ---- the composer row -----------------------------------------------------
 
     function EnhanceControl(props) {
@@ -406,7 +627,19 @@ window.__ModuleLoader__.load({
       const cancel = props && props.cancel
       const useInput = props && props.useInput
       const inputActions = props && props.inputActions
-      const t = props.t || makeT()
+      const t = typeof props.t === 'function' ? props.t : makeT()
+      const localeSubscribe = props && props.localeSubscribe
+      const localeGetSnapshot = props && props.localeGetSnapshot
+      // `locale.bind(NS)` reads the active language at call time, but React
+      // does not know it changed. Subscribing to the snapshot repaints the
+      // button and an open settings dialog as soon as DSH switches language.
+      if (
+        typeof React.useSyncExternalStore === 'function' &&
+        typeof localeSubscribe === 'function' &&
+        typeof localeGetSnapshot === 'function'
+      ) {
+        React.useSyncExternalStore(localeSubscribe, localeGetSnapshot, localeGetSnapshot)
+      }
 
       const draft = useInput ? useInput(function (s) { return s && s.draft }) : ''
       const currentDraft = typeof draft === 'string' ? draft : ''
@@ -415,14 +648,15 @@ window.__ModuleLoader__.load({
       const draftRef = useRef(currentDraft)
       draftRef.current = currentDraft
 
-      const [status, setStatus] = useState('')
+      const [status, setStatus] = useState(null)
       const [busy, setBusy] = useState(false)
-      const [pendingText, setPendingText] = useState('')
+      const [preview, setPreview] = useState(null)
       const [undoText, setUndoText] = useState('')
       const [dialogOpen, setDialogOpen] = useState(false)
       const statusTimer = useRef(0)
       const undoTimer = useRef(0)
       const abortRef = useRef(null)
+      const shortcutRef = useRef(function () { return false })
 
       const setDraft = inputActions && typeof inputActions.setDraft === 'function'
         ? inputActions.setDraft
@@ -430,10 +664,27 @@ window.__ModuleLoader__.load({
 
       const ready = Boolean(typeof enhance === 'function') && Boolean(setDraft) && Boolean(useInput)
 
-      function flash(message, ms) {
-        setStatus(message)
+      function flash(key, ms, suffix, suffixKey) {
+        setStatus({ key: key, suffix: suffix || '', suffixKey: suffixKey || '' })
         window.clearTimeout(statusTimer.current)
-        statusTimer.current = window.setTimeout(function () { setStatus('') }, ms || 2200)
+        statusTimer.current = window.setTimeout(function () { setStatus(null) }, ms || 2200)
+      }
+
+      function statusText(value) {
+        if (!value) return ''
+        if (typeof value === 'string') return value
+        return t(value.key) + (value.suffixKey ? t(value.suffixKey) : (value.suffix || ''))
+      }
+
+      function showHostError(message) {
+        const notice = hostErrorNotice(message)
+        if (notice.statusKey === 'cancelled') {
+          flash('cancelled', 1800)
+          return
+        }
+        if (notice.suffixKey) flash('failed', 3200, '', notice.suffixKey)
+        else if (notice.detail) flash('failed', 3200, notice.detail)
+        else flash('failed', 3200)
       }
 
       function applyEnhanced(text, previous, flag) {
@@ -444,9 +695,9 @@ window.__ModuleLoader__.load({
         setUndoText(previous)
         window.clearTimeout(undoTimer.current)
         undoTimer.current = window.setTimeout(function () { setUndoText('') }, UNDO_MS)
-        if (flag === 'truncated') flash(t('doneTruncated'), 3600)
-        else if (flag === 'interrupted') flash(t('doneInterrupted'), 3600)
-        else flash(t('done'), 1800)
+        if (flag === 'truncated') flash('doneTruncated', 3600)
+        else if (flag === 'interrupted') flash('doneInterrupted', 3600)
+        else flash('done', 1800)
       }
 
       function onClickUndo() {
@@ -454,56 +705,69 @@ window.__ModuleLoader__.load({
         const previous = undoText
         setUndoText('')
         setDraft(previous)
-        flash(t('undone'), 1800)
+        flash('undone', 1800)
       }
 
       async function onClick() {
         const current = draftRef.current
         if (!current.trim()) {
-          flash(t('empty'))
+          flash('empty')
           return
         }
         if (!ready) {
-          flash(t('notReady'))
+          flash('notReady')
           return
         }
-        // A fresh request supersedes any result still waiting for a decision:
-        // the user asked for something new, so the old one would be stale.
-        setPendingText('')
-
+        const jobId = 'j' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10)
         const controller = new AbortController()
         abortRef.current = controller
+        let stopPolling = function () {}
         setBusy(true)
-        setStatus(t('busy'))
+        setStatus({ key: 'busy' })
+        setPreview({ text: '', source: current, busy: true, reasoning: false, truncated: false, interrupted: false })
+        stopPolling = pollJob(jobId, controller.signal, function (update) {
+          setPreview(function (previous) {
+            if (!previous) return previous
+            return Object.assign({}, previous, {
+              text: update.text,
+              reasoning: update.reasoning,
+            })
+          })
+        })
         try {
-          const result = await enhance(current, controller.signal)
+          const result = await enhance(current, controller.signal, jobId)
           if (controller.signal.aborted) {
-            flash(t('cancelled'), 1800)
+            setPreview(null)
+            flash('cancelled', 1800)
             return
           }
           if (!result || !result.ok) {
-            flash(t('failed') + ((result && result.error) || 'unknown'), 3200)
+            setPreview(null)
+            showHostError((result && result.error) || '')
             return
           }
           const enhanced = typeof result.text === 'string' ? result.text.trim() : ''
           if (!enhanced) {
-            flash(t('noText'), 3200)
+            setPreview(null)
+            flash('noText', 3200)
             return
           }
-          // The user may have kept typing while the model was working. Silently
-          // overwriting that is data loss, so hold the result beside the button
-          // and let one click decide, instead of replacing text the user just wrote.
-          if (draftRef.current !== current) {
-            setPendingText(enhanced)
-            flash(t('conflict'), 9000)
-            return
-          }
-          applyEnhanced(enhanced, current, result.truncated === true
-            ? 'truncated'
-            : result.interrupted === true ? 'interrupted' : '')
+          setStatus(null)
+          setPreview(function (previous) {
+            return Object.assign({}, previous || {}, {
+              text: enhanced,
+              source: current,
+              busy: false,
+              reasoning: false,
+              truncated: result.truncated === true,
+              interrupted: result.interrupted === true,
+            })
+          })
         } catch (error) {
-          flash(t('failed') + (error && error.message ? error.message : String(error)), 3200)
+          setPreview(null)
+          showHostError(error && error.message ? error.message : String(error))
         } finally {
+          stopPolling()
           abortRef.current = null
           setBusy(false)
         }
@@ -512,29 +776,58 @@ window.__ModuleLoader__.load({
       function onClickCancel() {
         const controller = abortRef.current
         if (controller) controller.abort()
+        setPreview(null)
         if (typeof cancel === 'function') {
           // Fire and forget: the abort above already stops the Client side, the
           // command tells the Host to stop generating (and stop paying tokens).
           void cancel()
         }
-        flash(t('cancelled'), 1800)
+        flash('cancelled', 1800)
       }
 
       function onClickApply() {
+        if (!preview) return
         const previous = draftRef.current
-        const waiting = pendingText
-        setPendingText('')
-        applyEnhanced(waiting, previous, '')
+        const waiting = preview.text
+        const flag = preview.truncated ? 'truncated' : preview.interrupted ? 'interrupted' : ''
+        setPreview(null)
+        applyEnhanced(waiting, previous, flag)
       }
 
+      function onClickDiscard() {
+        setPreview(null)
+        flash('discarded', 1800)
+      }
+
+      shortcutRef.current = function () {
+        if (!ready || busy || dialogOpen || preview) return false
+        onClick()
+        return true
+      }
+
+      React.useEffect(function () {
+        function onKeyDown(event) {
+          if (!event || event.repeat) return
+          const key = String(event.key || '').toLowerCase()
+          const modifier = event.ctrlKey || event.metaKey
+          if (key !== 'e' || !modifier || !event.shiftKey || event.altKey) return
+          if (shortcutRef.current && shortcutRef.current()) {
+            if (typeof event.preventDefault === 'function') event.preventDefault()
+          }
+        }
+        window.addEventListener('keydown', onKeyDown)
+        return function () { window.removeEventListener('keydown', onKeyDown) }
+      }, [])
+
+      const statusLabel = statusText(status)
       let label = t('enhance')
       if (busy) label = t('busy')
-      else if (status) label = status
+      else if (statusLabel) label = statusLabel
 
       let tone = {}
       if (busy) tone = { opacity: 0.6, cursor: 'wait' }
-      else if (status && status.indexOf(t('done')) === 0) tone = { color: 'var(--dsw-alias-fg-success, #1a7f37)' }
-      else if (status && status.indexOf(t('failed')) === 0) tone = { color: 'var(--dsw-alias-fg-danger, #c0392b)' }
+      else if (status && (status.key === 'done' || status.key === 'doneTruncated' || status.key === 'doneInterrupted')) tone = { color: 'var(--dsw-alias-fg-success, #1a7f37)' }
+      else if (status && status.key === 'failed') tone = { color: 'var(--dsw-alias-fg-danger, #c0392b)' }
       else if (!ready) tone = { color: 'var(--dsw-alias-fg-danger, #c0392b)' }
 
       const children = [
@@ -542,7 +835,7 @@ window.__ModuleLoader__.load({
           key: 'enhance',
           type: 'button',
           'aria-label': label,
-          title: t('enhanceHint'),
+          title: t('enhanceHint') + ' — ' + t('shortcutHint'),
           disabled: busy || !ready,
           onClick: onClick,
           style: Object.assign({}, baseStyle, tone),
@@ -560,19 +853,6 @@ window.__ModuleLoader__.load({
           onClick: onClickCancel,
           style: Object.assign({}, baseStyle, { padding: '0 7px', fontSize: 11 }),
         }, t('cancel')))
-      }
-      if (pendingText) {
-        children.push(h('button', {
-          key: 'apply',
-          type: 'button',
-          'aria-label': t('apply'),
-          title: t('apply'),
-          onClick: onClickApply,
-          style: Object.assign({}, baseStyle, {
-            padding: '0 7px', fontSize: 11,
-            color: 'var(--dsw-alias-fg-success, #1a7f37)',
-          }),
-        }, t('apply')))
       }
       if (undoText) {
         children.push(h('button', {
@@ -597,7 +877,18 @@ window.__ModuleLoader__.load({
           key: 'dialog',
           t: t,
           onClose: function () { setDialogOpen(false) },
-          onSaved: function () { flash(t('saved'), 1600) },
+          onSaved: function () { flash('saved', 1600) },
+        }))
+      }
+      if (preview) {
+        children.push(h(PreviewDialog, {
+          key: 'preview',
+          t: t,
+          preview: preview,
+          draftChanged: currentDraft !== preview.source,
+          onApply: onClickApply,
+          onDiscard: onClickDiscard,
+          onCancel: onClickCancel,
         }))
       }
 
@@ -608,20 +899,39 @@ window.__ModuleLoader__.load({
 
     function resolveTranslator(ctx) {
       let bound
+      let subscribe
+      let getSnapshot
       try {
-        const locale = typeof ctx.get === 'function' ? ctx.get('locale') : undefined
-        if (locale && typeof locale.register === 'function') locale.register(NS, STRINGS)
+        const locale = typeof ctx.get === 'function'
+          ? ctx.get('locale')
+          : ctx && ctx.locale
+        if (locale && typeof locale.register === 'function') {
+          const register = function () { return locale.register(NS, STRINGS) }
+          if (typeof ctx.effect === 'function') ctx.effect(register, 'prompt-enhancer: locale dictionary')
+          else register()
+        }
         if (locale && typeof locale.bind === 'function') bound = locale.bind(NS)
+        if (locale && typeof locale.subscribe === 'function') {
+          subscribe = function (listener) { return locale.subscribe(listener) }
+        }
+        if (locale && typeof locale.getSnapshot === 'function') {
+          getSnapshot = function () { return locale.getSnapshot() }
+        }
       } catch {
         // A host without the locale service keeps the built-in Chinese table.
       }
-      return makeT(bound)
+      return {
+        t: makeT(bound, getSnapshot),
+        subscribe: subscribe,
+        getSnapshot: getSnapshot,
+      }
     }
 
     return {
-      inject: ['slots', 'remote', 'remote.commands'],
+      inject: ['slots', 'remote', 'remote.commands', 'locale'],
       apply(ctx) {
-        const t = resolveTranslator(ctx)
+        const translator = resolveTranslator(ctx)
+        const t = translator.t
         // `conversation.input.left` is the interactive composer tool row.
         // It is session-scoped, so the button appears whenever there is a
         // real input box — including the new-session page, which gets a draft
@@ -640,10 +950,14 @@ window.__ModuleLoader__.load({
             inject: function (sessionId) {
               return {
                 t: t,
-                enhance: async function (text, signal) {
+                localeSubscribe: translator.subscribe,
+                localeGetSnapshot: translator.getSnapshot,
+                enhance: async function (text, signal, jobId) {
                   // One command line carries the whole draft; index.js decodes
                   // the base64 payload back to the exact original text.
-                  const line = '/enhance ' + encodeForCommand(String(text))
+                  const line = '/enhance '
+                    + (jobId ? 'job:' + jobId + ' ' : '')
+                    + encodeForCommand(String(text))
                   let answered
                   try {
                     answered = await ctx.remote.commands.execute(
