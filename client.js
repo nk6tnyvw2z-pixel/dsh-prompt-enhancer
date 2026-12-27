@@ -1,5 +1,5 @@
 window.__ModuleLoader__.load({
-  id: 'dsh-prompt-enhancer',
+  id: 'dsh-prompt-enhancer-nk',
   factory(require) {
     const React = require('react')
     const ReactDom = require('react-dom')
@@ -928,7 +928,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'remote', 'remote.commands', 'locale'],
+      inject: ['slots', 'remote', 'remote:commands', 'locale'],
       apply(ctx) {
         const translator = resolveTranslator(ctx)
         const t = translator.t

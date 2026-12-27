@@ -343,7 +343,7 @@ function readDefaultModel(ctx) {
  * thinking chunks, which must never be mistaken for the enhanced prompt.
  */
 export function collector() {
-  const state = { text: '', reasoning: '', finish: undefined, chunks: 0 }
+  const state = { text: '', reasoning: '', finish: undefined, failure: undefined, chunks: 0 }
   return {
     state,
     push(chunk) {
@@ -351,7 +351,14 @@ export function collector() {
       state.chunks += 1
       if (chunk.type === 'text-delta' && typeof chunk.text === 'string') state.text += chunk.text
       else if (chunk.type === 'reasoning-delta' && typeof chunk.text === 'string') state.reasoning += chunk.text
-      else if (chunk.type === 'finish') state.finish = chunk.reason
+      else if (chunk.type === 'finish') {
+        state.finish = chunk.reason
+        // DSH 0.4 moved the failure facts under the finish reason and renamed
+        // the message field; 0.3 kept them on the chunk. Read both shapes.
+        const reason = chunk.reason && typeof chunk.reason === 'object' ? chunk.reason : {}
+        const failure = reason.failure || chunk.failure
+        if (failure && typeof failure === 'object') state.failure = failure
+      }
     },
   }
 }
@@ -360,6 +367,20 @@ function finishKind(finish) {
   if (!finish) return undefined
   if (typeof finish === 'string') return finish
   return finish.kind
+}
+
+/**
+ * Run one prepared call on either DSH line.
+ *
+ * 0.3 adapters stream the options they are handed. 0.4 binds a call to one
+ * adapter registration at prepareCall time and refuses a request whose route
+ * or controls disagree with that prepared config (`INVALID_PREPARED_CALL`), so
+ * the request must restate the prepared config exactly — including any control
+ * the adapter materialized as a default.
+ */
+function requestStream(call, options) {
+  if (typeof call.stream !== 'function') throw new Error('模型服务不支持流式调用')
+  return call.stream(options)
 }
 
 /**
@@ -491,7 +512,7 @@ export async function enhance(ctx, invocation, settings) {
 
     const sink = collector()
     try {
-      for await (const chunk of call.stream(options)) {
+      for await (const chunk of requestStream(call, options)) {
         sink.push(chunk)
         publishJob(jobId, { text: sink.state.text, reasoning: sink.state.reasoning, tokens, done: false })
         if (signal.aborted) break
@@ -517,8 +538,11 @@ export async function enhance(ctx, invocation, settings) {
     if (kind === 'aborted' || kind === 'error') {
       const partial = sink.state.text.trim()
       if (partial) return finish({ kind: 'success', text: restoreProtected(partial, tokens), interrupted: true })
-      const failure = sink.state.finish && sink.state.finish.failure ? sink.state.finish.failure : {}
-      return finish({ kind: 'error', text: failure.message || `模型生成中断（${kind}）` })
+      const failure = sink.state.failure || {}
+      const message = typeof failure.message === 'string'
+        ? failure.message
+        : typeof failure.detail === 'string' ? failure.detail : ''
+      return finish({ kind: 'error', text: message || `模型生成中断（${kind}）` })
     }
 
     const text = sink.state.text.trim()
@@ -650,17 +674,77 @@ export function registerSettingsApi(ctx) {
 // The global default model is looked up opportunistically (see readDefaultModel)
 // so a host without that service still loads the plugin.
 export const inject = ['llm']
+/**
+ * Command and settings registrations.
+ *
+ * The slash command needs the `commands` service, and a Host may load this
+ * plugin before that service exists. 0.3 offers the Executor (`ctx.commands`
+ * with `register`) asynchronously; 0.4 additionally serves a client
+ * `remote/commands` namespace whose `execute` hands the line back to the Host,
+ * which serves it in-process ahead of that chain. Both lines are supported:
+ * prefer a local Executor, otherwise register on the remote namespace.
+ */
+const EXECUTOR_KEYS = ['commands', 'remote/commands', 'remote:commands']
+
+function hostExecutor(ctx) {
+  for (const key of EXECUTOR_KEYS) {
+    const service = typeof ctx.get === 'function' ? ctx.get(key) : undefined
+    if (service && typeof service.register === 'function') return service
+  }
+  return undefined
+}
+
+function clientExecutor(ctx) {
+  for (const key of EXECUTOR_KEYS) {
+    const service = typeof ctx.get === 'function' ? ctx.get(key) : undefined
+    if (service && typeof service.execute === 'function') return service
+  }
+  const remote = typeof ctx.get === 'function' ? ctx.get('remote') : undefined
+  const namespaced = remote && remote.commands
+  if (namespaced && typeof namespaced.execute === 'function') return namespaced
+  return undefined
+}
+
+function commandDefinition() {
+  return {
+    definitionId: 'dsh-prompt-enhancer',
+    name: COMMAND_NAME,
+    description: '把输入的大白话改写成结构化的增强提示词（AI 增强） / Rewrite into a structured, enhanced prompt (AI)',
+    input: { hint: '输入你想增强的文字 / Type the text you want to enhance' },
+    handler: (invocation) => enhance(ctx, invocation),
+  }
+}
+
+function registerCommand(executor, definition) {
+  if (typeof executor.register === 'function') return executor.register(definition)
+  if (typeof executor.execute === 'function') {
+    return executor.register({
+      definitionId: definition.definitionId,
+      name: definition.name,
+      description: definition.description,
+      ...(definition.input ? { input: definition.input } : {}),
+      handler: (invocation) => executor.execute(invocation.agent, invocation.rawInput, [], invocation.signal),
+    })
+  }
+  return undefined
+}
 
 export function apply(ctx, config) {
-  ctx.inject(['commands'], (c) => {
-    c.commands.register({
+  // `handler` closes over the plugin ctx, not the injected child, so the
+  // definition is built where that ctx is in scope.
+  const install = () => {
+    const executor = hostExecutor(ctx) || clientExecutor(ctx)
+    if (!executor) return
+    registerCommand(executor, {
       definitionId: 'dsh-prompt-enhancer',
       name: COMMAND_NAME,
       description: '把输入的大白话改写成结构化的增强提示词（AI 增强） / Rewrite into a structured, enhanced prompt (AI)',
       input: { hint: '输入你想增强的文字 / Type the text you want to enhance' },
       handler: (invocation) => enhance(ctx, invocation),
     })
-  })
+  }
+  if (hostExecutor(ctx) || clientExecutor(ctx)) install()
+  else ctx.inject(EXECUTOR_KEYS, install)
   // The settings API is optional: a headless host without a Web server simply
   // keeps the saved settings file as the only editor.
   ctx.inject(['webServer'], (c) => registerSettingsApi(c))

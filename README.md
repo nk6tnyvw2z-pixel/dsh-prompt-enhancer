@@ -41,12 +41,12 @@ A [DeepSeek Harness](https://github.com/deepseek-ai/DeepSeek-Harness) plugin tha
 
 ### 安装
 
-在 DSH 的 **插件** 页 → **添加插件**，输入 `dsh-prompt-enhancer-nk`，安装并启用；然后**完全退出 DSH 再打开**（托盘图标右键退出，不是关窗口），刷新后即可在输入框下方看到按钮。
+在 DSH 的 **插件** 页 → **添加插件**，输入 `dsh-prompt-enhancer`，安装并启用；然后**完全退出 DSH 再打开**（托盘图标右键退出，不是关窗口），刷新后即可在输入框下方看到按钮。
 
 命令行方式：
 
 ```sh
-dsh plugin add dsh-prompt-enhancer-nk
+dsh plugin add dsh-prompt-enhancer
 ```
 
 ### 使用前注意
@@ -82,12 +82,12 @@ dsh plugin add dsh-prompt-enhancer-nk
 
 ### Install
 
-In DSH's **Plugins** page → **Add plugin**, enter `dsh-prompt-enhancer-nk`, install and enable; then **fully quit and reopen DSH** (exit from the tray icon, not just closing the window).
+In DSH's **Plugins** page → **Add plugin**, enter `dsh-prompt-enhancer`, install and enable; then **fully quit and reopen DSH** (exit from the tray icon, not just closing the window).
 
 Command line:
 
 ```sh
-dsh plugin add dsh-prompt-enhancer-nk
+dsh plugin add dsh-prompt-enhancer
 ```
 
 ### Before you use

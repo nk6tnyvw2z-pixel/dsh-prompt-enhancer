@@ -1,51 +1,62 @@
 {
-    "name":  "dsh-prompt-enhancer-nk",
-    "version":  "2.2.0",
-    "private":  false,
-    "type":  "module",
-    "license":  "MIT",
-    "description":  "A button below the chat input box that turns plain text into a structured prompt with streaming preview, strength presets, shortcuts, protected tokens, cancel, undo and an in-app settings dialog.",
-    "repository":  {
-                       "type":  "git",
-                       "url":  "https://github.com/nk6tnyvw2z-pixel/dsh-prompt-enhancer.git"
-                   },
-    "keywords":  [
-                     "dsh-plugin",
-                     "prompt",
-                     "enhancer",
-                     "ui"
-                 ],
-    "scripts":  {
-                    "test":  "node test/test-enhance-input.mjs \u0026\u0026 node test/test-enhance-host.mjs \u0026\u0026 node test/test-enhancer-client.mjs"
-                },
-    "exports":  {
-                    ".":  "./index.js",
-                    "./client":  "./client.js",
-                    "./locale/*.json":  "./locale/*.json",
-                    "./icon":  "./icon.svg"
-                },
-    "files":  [
-                  "index.js",
-                  "client.js",
-                  "cordis.patch.yml",
-                  "locale/*.json",
-                  "docs",
-                  "icon.svg",
-                  "README.md",
-                  "LICENSE"
-              ],
-    "dsh":  {
-                "bundle":  {
-                               "patch":  "./cordis.patch.yml"
-                           },
-                "client":  {
-                               "platform":  "web",
-                               "immediately":  true,
-                "inject":  [
-                                              "@deepseek-ai/dsh-client-locale",
-                                              "@deepseek-ai/dsh-api-remotes",
-                                              "@deepseek-ai/dsh-client-ui-conversation"
-                                          ]
-                           }
-            }
+  "name": "dsh-prompt-enhancer-nk",
+  "version": "2.2.1",
+  "private": false,
+  "type": "module",
+  "license": "MIT",
+  "description": "A button below the chat input box that turns plain text into a structured prompt with streaming preview, strength presets, shortcuts, protected tokens, cancel, undo and an in-app settings dialog.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nk6tnyvw2z-pixel/dsh-prompt-enhancer.git"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "prompt",
+    "enhancer",
+    "ui",
+    "deepseek-harness",
+    "dsh",
+    "prompt-engineering"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "gates": "node scripts/gates.mjs",
+    "lint": "node scripts/check-style.mjs",
+    "pack": "node scripts/check-pack.mjs",
+    "test": "node test/test-enhance-input.mjs && node test/test-enhance-host.mjs && node test/test-enhancer-client.mjs",
+    "typecheck": "node scripts/check-syntax.mjs"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-api-remotes",
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  },
+  "engines": {
+    "dsh": ">=0.3.0-rc.5 <0.5.0"
+  }
 }
